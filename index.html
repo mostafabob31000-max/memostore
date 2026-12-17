@@ -94,13 +94,6 @@ label{font-size:13px; color:var(--muted); display:block; margin-bottom:4px;}
         <button class="fb-btn" onclick="doLogin()">تسجيل الدخول</button>
         <button class="fb-forgot" onclick="document.getElementById('li_pass').focus()">هل نسيت كلمة السر؟</button>
         <div class="msg err" id="li_msg" style="margin-top:10px"></div>
-        <hr>
-        <button class="ghost" onclick="showResetConfirm()">مسح الخزنة والبدء من جديد</button>
-        <div id="resetConfirmBox" class="hidden" style="margin-top:10px;text-align:center">
-          <p style="color:var(--danger);font-size:13px">هيتمسح كل حاجة نهائي ومش هترجع. متأكد؟</p>
-          <button class="danger" onclick="resetAll()">نعم، امسح نهائياً</button>
-          <button class="ghost" onclick="document.getElementById('resetConfirmBox').classList.add('hidden')">إلغاء</button>
-        </div>
       </div>
   </div>
   </div>
@@ -167,7 +160,8 @@ async function aesDecrypt(key, ivB64, dataB64){
 
 async function loadStore(){
   const {data, error} = await sb.from('vault_store').select('*').eq('id', ROW_ID).maybeSingle();
-  if(error || !data) return null;
+  if(error) throw new Error(error.message);
+  if(!data) return null;
   return {
     salt:data.salt,
     userWrap:{iv:data.user_wrap_iv, data:data.user_wrap_data},
@@ -176,17 +170,20 @@ async function loadStore(){
   };
 }
 async function saveStore(s){
-  await sb.from('vault_store').upsert({
+  const {error} = await sb.from('vault_store').upsert({
     id:ROW_ID, salt:s.salt,
     user_wrap_iv:s.userWrap.iv, user_wrap_data:s.userWrap.data,
     admin_wrap_iv:s.adminWrap.iv, admin_wrap_data:s.adminWrap.data,
     vault_iv:s.vaultData.iv, vault_data:s.vaultData.data
   });
+  if(error) throw new Error(error.message);
 }
 
 async function init(){
-  const s=await loadStore();
-  if(s){ document.getElementById('setupBox').classList.add('hidden'); document.getElementById('loginBox').classList.remove('hidden'); }
+  try{
+    const s=await loadStore();
+    if(s){ document.getElementById('setupBox').classList.add('hidden'); document.getElementById('loginBox').classList.remove('hidden'); }
+  }catch(e){ document.getElementById('su_msg').textContent='مشكلة في الاتصال بقاعدة البيانات: '+e.message; }
 }
 init();
 
@@ -203,7 +200,10 @@ async function doSetup(){
   const userWrap=await aesEncrypt(userDK, rawVaultKey);
   const adminWrap=await aesEncrypt(adminDK, rawVaultKey);
   const vaultData=await aesEncrypt(await crypto.subtle.importKey('raw', rawVaultKey, 'AES-GCM', false, ['encrypt']), new TextEncoder().encode('[]'));
-  await saveStore({salt:b64(salt), userWrap, adminWrap, vaultData});
+  try{
+    if(await loadStore()){ location.reload(); return; }
+    await saveStore({salt:b64(salt), userWrap, adminWrap, vaultData});
+  }catch(e){ msg.textContent='الخزنة ما اتعملتش: '+e.message; return; }
   document.getElementById('setupBox').classList.add('hidden');
   document.getElementById('loginBox').classList.remove('hidden');
 }
@@ -211,7 +211,8 @@ async function doSetup(){
 async function doLogin(){
   const pass=document.getElementById('li_pass').value;
   const msg=document.getElementById('li_msg'); msg.textContent='';
-  const s=await loadStore();
+  let s;
+  try{ s=await loadStore(); }catch(e){ msg.textContent='مشكلة في الاتصال: '+e.message; return; }
   if(!s){msg.textContent='لا توجد خزنة محفوظة';return;}
   const salt=unb64(s.salt);
   const dk=await deriveKey(pass, salt);
@@ -219,7 +220,7 @@ async function doLogin(){
   try{ rawVaultKey=await aesDecrypt(dk, s.userWrap.iv, s.userWrap.data); who='user'; }catch(e){}
   if(!rawVaultKey){ try{ rawVaultKey=await aesDecrypt(dk, s.adminWrap.iv, s.adminWrap.data); who='admin'; }catch(e){} }
   if(!rawVaultKey){ msg.textContent='كلمة السر غلط'; return; }
-  vaultKey=await crypto.subtle.importKey('raw', rawVaultKey, 'AES-GCM', false, ['encrypt','decrypt']);
+  vaultKey=await crypto.subtle.importKey('raw', rawVaultKey, 'AES-GCM', true, ['encrypt','decrypt']);
   role=who;
   const plain=await aesDecrypt(vaultKey, s.vaultData.iv, s.vaultData.data);
   entries=JSON.parse(new TextDecoder().decode(plain));
@@ -229,16 +230,12 @@ async function doLogin(){
   renderEntries();
 }
 
-async function persistEntries(){
-  const s=loadStore();
-  const ctBuf=await crypto.subtle.encrypt({name:'AES-GCM', iv:unb64((await aesEncrypt(vaultKey,new ArrayBuffer(0))).iv)}, vaultKey, new TextEncoder().encode(JSON.stringify(entries)));
-  // simpler: reuse aesEncrypt helper properly
-}
 async function saveEntries(){
   const s=await loadStore();
   s.vaultData = await aesEncrypt(vaultKey, new TextEncoder().encode(JSON.stringify(entries)));
   await saveStore(s);
 }
+window.addEventListener('unhandledrejection', e=>alert('الحفظ فشل: '+(e.reason?.message||e.reason)));
 
 function renderEntries(){
   const box=document.getElementById('entries');
@@ -288,7 +285,7 @@ async function changePass(which){
   const rawKey = await crypto.subtle.exportKey('raw', vaultKey);
   const wrap = await aesEncrypt(ndk, rawKey);
   if(which==='user') s.userWrap=wrap; else s.adminWrap=wrap;
-  saveStore(s);
+  await saveStore(s);
   msg.textContent = which==='user' ? 'اتغيرت كلمة السر الأساسية بنجاح' : 'اتغيرت كلمة سر الأدمن بنجاح';
   document.getElementById('np_user').value=''; document.getElementById('np_admin').value='';
 }
@@ -298,13 +295,6 @@ function lockVault(){
   document.getElementById('screen-vault').classList.add('hidden');
   document.getElementById('screen-login').classList.remove('hidden');
   document.getElementById('li_pass').value='';
-}
-function showResetConfirm(){
-  document.getElementById('resetConfirmBox').classList.remove('hidden');
-}
-async function resetAll(){
-  await sb.from('vault_store').delete().eq('id', ROW_ID);
-  location.reload();
 }
 </script>
 </body>
